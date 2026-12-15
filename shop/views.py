@@ -744,6 +744,11 @@ def assistant_page(request):
     return render(request, 'shop/assistant.html')
 
 
+@staff_member_required
+def assistant_status(request):
+    return JsonResponse(chatbot.get_llm_status())
+
+
 @require_POST
 def assistant_ask(request):
     ip_key = ratelimit.make_key('ai-chat', ratelimit.client_ip(request))

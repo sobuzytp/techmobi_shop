@@ -36,6 +36,7 @@ urlpatterns = [
     # built-in AI assistant
     path('assistant/', views.assistant_page, name='assistant'),
     path('assistant/ask/', views.assistant_ask, name='assistant_ask'),
+    path('assistant/status/', views.assistant_status, name='assistant_status'),
 
     # staff
     path('dashboard/', views.dashboard, name='dashboard'),

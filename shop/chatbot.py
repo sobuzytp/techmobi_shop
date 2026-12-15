@@ -88,6 +88,22 @@ def _product_card(product):
     }
 
 
+_LAST_LLM_ERROR = ""
+_LAST_LLM_OK = False
+
+
+def get_llm_status():
+    cfg = _get_llm_config()
+    return {
+        'configured': bool(cfg),
+        'provider': cfg[0] if cfg else None,
+        'model': cfg[2] if cfg else None,
+        'key_prefix': (cfg[1][:6] + '...') if cfg and cfg[1] else None,
+        'last_ok': _LAST_LLM_OK,
+        'last_error': _LAST_LLM_ERROR,
+    }
+
+
 def _score_products(query_norm, query_tokens, products):
     q_content = _content_tokens(query_tokens)
     if not q_content:
@@ -127,7 +143,9 @@ def _score_products(query_norm, query_tokens, products):
         score += overlap * 3.5
 
         for qt in q_content:
-            best_fuzzy = max((SequenceMatcher(None, qt, nt).ratio() for nt in name_set), default=0.0)
+            if len(qt) < 5:
+                continue
+            best_fuzzy = max((SequenceMatcher(None, qt, nt).ratio() for nt in name_set if len(nt) >= 5), default=0.0)
             if best_fuzzy >= 0.82:
                 score += best_fuzzy * 2.5
 
@@ -204,8 +222,11 @@ def _get_llm_config():
 
 def _call_llm(message, history, system_prompt):
     """Call configured LLM using stdlib urllib. Returns reply string or None on failure."""
+    global _LAST_LLM_ERROR, _LAST_LLM_OK
     cfg = _get_llm_config()
     if not cfg:
+        _LAST_LLM_ERROR = "No GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY found in environment."
+        _LAST_LLM_OK = False
         return None
 
     try:
@@ -240,6 +261,8 @@ def _call_llm(message, history, system_prompt):
                     if candidates:
                         parts = candidates[0].get('content', {}).get('parts', [])
                         if parts:
+                            _LAST_LLM_OK = True
+                            _LAST_LLM_ERROR = ""
                             return parts[0].get('text', '').strip()
                 except urllib.error.HTTPError as e:
                     err_body = ''
@@ -247,7 +270,9 @@ def _call_llm(message, history, system_prompt):
                         err_body = e.read().decode('utf-8', errors='replace')[:300]
                     except Exception:
                         pass
-                    print(f"[TechMobi AI] Gemini HTTP {e.code} ({m_name}): {err_body}", file=sys.stderr)
+                    _LAST_LLM_OK = False
+                    _LAST_LLM_ERROR = f"Gemini HTTP {e.code} ({m_name}): {err_body}"
+                    print(f"[TechMobi AI] {_LAST_LLM_ERROR}", file=sys.stderr)
                     continue
 
         elif cfg[0] == 'openai_compat':
@@ -279,8 +304,12 @@ def _call_llm(message, history, system_prompt):
                 data = json.loads(resp.read().decode('utf-8'))
             choices = data.get('choices') or []
             if choices:
+                _LAST_LLM_OK = True
+                _LAST_LLM_ERROR = ""
                 return choices[0].get('message', {}).get('content', '').strip()
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, KeyError) as e:
+        _LAST_LLM_OK = False
+        _LAST_LLM_ERROR = str(e)
         print(f"[TechMobi AI] LLM error: {e}", file=sys.stderr)
         return None
     return None
