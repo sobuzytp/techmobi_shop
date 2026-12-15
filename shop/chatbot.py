@@ -336,7 +336,7 @@ def _call_llm(message, history, system_prompt):
                     'Content-Type': 'application/json',
                     'Accept': 'application/json',
                     'Authorization': f'Bearer {api_key}',
-                    'User-Agent': 'TechMobi-Piku/1.0',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 },
                 method='POST',
             )
@@ -697,20 +697,9 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
                 'intent': 'page',
             }
 
-    # 7. Natural unavailable-brand / general fallback
-    content = _content_tokens(tokens)
-    if content and len(content) <= 2:
-        term = content[0].title()
-        brand_list = ', '.join(brands[:5]) if brands else 'our listed brands'
-        return {
-            'reply': f"We don't currently have any {term} items in our catalog. Right now we carry {brand_list}—would you like to see our featured products?",
-            'products': [_product_card(p) for p in in_stock_products[:2]],
-            'suggestions': ['What brands do you sell?', 'Featured phones', 'How many products do you have?'],
-            'intent': 'not_available',
-        }
-
+    # 7. Natural general fallback
     return {
-        'reply': "I'm here to help with anything at TechMobi! You can ask me how many products we have, which brands we carry, specific phone specs or prices, or delivery details.",
+        'reply': "I'm Piku, TechMobi's AI assistant! You can ask me how many products we have, which brands we carry, specific phone specs or prices, or how to order.",
         'products': [],
         'suggestions': ['How many products do you have?', 'What brands do you sell?', 'Delivery charge?'],
         'intent': 'fallback',

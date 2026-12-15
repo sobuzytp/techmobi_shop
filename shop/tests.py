@@ -1324,8 +1324,8 @@ class ChatbotTests(TestCase):
             data='{"message": "vivo"}',
             content_type='application/json',
         )
-        self.assertEqual(res.json()['intent'], 'not_available')
-        self.assertIn('Vivo', res.json()['reply'])
+        self.assertEqual(res.json()['intent'], 'fallback')
+        self.assertIn('Piku', res.json()['reply'])
 
         # Budget query
         res = self.client.post(
