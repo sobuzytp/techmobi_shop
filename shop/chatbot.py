@@ -92,13 +92,36 @@ _LAST_LLM_ERROR = ""
 _LAST_LLM_OK = False
 
 
+def _read_dotenv_keys():
+    """Read key=value pairs from .env in project root or techmobi/ folder."""
+    found = {}
+    base = getattr(settings, 'BASE_DIR', None)
+    if not base:
+        return found, []
+    checked = []
+    for candidate in (base / '.env', base / 'techmobi' / '.env'):
+        if candidate.is_file():
+            checked.append(str(candidate))
+            try:
+                for raw in candidate.read_text(encoding='utf-8').splitlines():
+                    line = raw.strip()
+                    if line and not line.startswith('#') and '=' in line:
+                        k, v = line.split('=', 1)
+                        found.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+            except OSError:
+                pass
+    return found, checked
+
+
 def get_llm_status():
     cfg = _get_llm_config()
+    _, env_files = _read_dotenv_keys()
     return {
         'configured': bool(cfg),
         'provider': cfg[0] if cfg else None,
         'model': cfg[2] if cfg else None,
         'key_prefix': (cfg[1][:6] + '...') if cfg and cfg[1] else None,
+        'env_files_found': env_files,
         'last_ok': _LAST_LLM_OK,
         'last_error': _LAST_LLM_ERROR,
     }
@@ -202,19 +225,24 @@ def _build_rag_context(all_products, settings_obj, context_product=None):
 
 
 def _get_llm_config():
-    """Return (provider, api_key, model) from env or Django settings, or None."""
-    gemini_key = os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', '')
-    if gemini_key:
-        return ('gemini', gemini_key, os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash'))
+    """Return (provider, api_key, model) from env, .env, or Django settings, or None."""
+    dotenv, _ = _read_dotenv_keys()
 
-    groq_key = os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', '')
+    def _get(name):
+        return os.environ.get(name) or dotenv.get(name) or getattr(settings, name, '')
+
+    gemini_key = _get('GEMINI_API_KEY')
+    if gemini_key:
+        return ('gemini', gemini_key, _get('GEMINI_MODEL') or 'gemini-2.5-flash')
+
+    groq_key = _get('GROQ_API_KEY')
     if groq_key:
-        return ('openai_compat', groq_key, os.environ.get('GROQ_MODEL', 'llama-3.1-8b-instant'),
+        return ('openai_compat', groq_key, _get('GROQ_MODEL') or 'llama-3.1-8b-instant',
                 'https://api.groq.com/openai/v1/chat/completions')
 
-    openai_key = os.environ.get('OPENAI_API_KEY') or getattr(settings, 'OPENAI_API_KEY', '')
+    openai_key = _get('OPENAI_API_KEY')
     if openai_key:
-        return ('openai_compat', openai_key, os.environ.get('OPENAI_MODEL', 'gpt-4o-mini'),
+        return ('openai_compat', openai_key, _get('OPENAI_MODEL') or 'gpt-4o-mini',
                 'https://api.openai.com/v1/chat/completions')
 
     return None
