@@ -35,6 +35,7 @@ STOPWORDS = {
     'many', 'much', 'phone', 'phones', 'mobile', 'mobiles', 'product', 'products',
     'item', 'items', 'price', 'cost', 'tk', 'bdt', 'stock', 'available',
     'availability', 'spec', 'specs', 'specification', 'details', 'detail', 'info',
+    'name', 'called',
 }
 
 SPEC_KEYWORDS = {
@@ -438,10 +439,20 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
     greetings = {'hi', 'hello', 'hey', 'hlw', 'greetings', 'good', 'morning', 'afternoon', 'evening'}
     if token_set <= greetings or (len(tokens) <= 3 and token_set & {'hi', 'hello', 'hey', 'hlw'}):
         return {
-            'reply': "Hi there! I'm the TechMobi AI Assistant. Ask me anything about our phones, specs, prices, or store policies.",
+            'reply': "Hi, I'm Piku, TechMobi's AI shopping assistant! Ask me anything about our phones, accessories, prices, specs, or delivery.",
             'products': [],
             'suggestions': ['How many products do you have?', 'Phones under Tk 25,000', 'Delivery charge?'],
             'intent': 'greeting',
+        }
+
+    if ('name' in token_set and token_set & {'your', 'you', 'bot', 'ai'}) or (
+        'who' in token_set and 'you' in token_set
+    ) or ('what' in token_set and 'you' in token_set and 'do' in token_set):
+        return {
+            'reply': "Hi, I'm Piku! I'm TechMobi's AI assistant—I can help you explore products, check prices and specs, compare models, or answer delivery questions.",
+            'products': [],
+            'suggestions': ['How many products do you have?', 'Featured phones', 'What brands do you sell?'],
+            'intent': 'identity',
         }
 
     acks = {'great', 'ok', 'okay', 'cool', 'nice', 'awesome', 'perfect', 'thanks', 'thank', 'ty', 'thx', 'alright', 'sure', 'got', 'understood', 'fine', 'wow'}
@@ -463,7 +474,7 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
 
     if ('who' in token_set and 'you' in token_set) or ('what' in token_set and 'you' in token_set and 'do' in token_set):
         return {
-            'reply': "I'm TechMobi's AI shopping assistant—I can help you find products, check prices and specs, compare models, and answer delivery or warranty questions.",
+            'reply': "I'm Piku, TechMobi's AI shopping assistant—I can help you find products, check prices and specs, compare models, and answer delivery or warranty questions.",
             'products': [],
             'suggestions': ['How many products do you have?', 'Featured phones', 'What brands do you sell?'],
             'intent': 'identity',
@@ -697,10 +708,12 @@ def answer_question(message, product_id=None, history=None):
     # Try real LLM (RAG) first if API key is configured
     rag_context = _build_rag_context(all_products, settings_obj, context_product)
     system_prompt = (
-        "You are TechMobi's friendly, intelligent AI shopping assistant. "
+        "Your name is Piku, and you are TechMobi's friendly, intelligent AI shopping assistant. "
+        "When greeting users or asked your name, introduce yourself as Piku from TechMobi. "
         "Always reply in natural, clear, concise English (1 to 3 sentences). "
-        "Answer any question the user asks—whether about product counts, brands, comparisons, recommendations, "
-        "specific specs, prices, stock, or store policies—using ONLY the live store data below. "
+        "You can answer any natural English question—including greetings, general tech advice, product counts, brands, "
+        "comparisons, recommendations, specific specs, prices, stock, or store policies. "
+        "For TechMobi store facts, prices, and stock, rely strictly on the live store data below. "
         "If a requested brand or product is not in the store data, say so politely and mention what IS available.\n\n"
         + rag_context
     )

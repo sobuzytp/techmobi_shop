@@ -54,7 +54,7 @@
                 </li>
                 {% endif %}
                 <li class="nav-item"><a class="nav-link" href="{% url 'shop:track_order' %}">Track Order</a></li>
-                <li class="nav-item"><a class="nav-link" href="{% url 'shop:assistant' %}"><i class="bi bi-robot"></i> AI Bot</a></li>
+                <li class="nav-item"><a class="nav-link" href="{% url 'shop:assistant' %}"><i class="bi bi-robot"></i> Ask Piku</a></li>
             </ul>
             <form class="d-flex me-3" role="search" method="get" action="{% url 'shop:product_list' %}">
                 <input class="form-control me-2" type="search" name="q" placeholder="Search phones..."
@@ -173,8 +173,8 @@
             <div class="d-flex align-items-center gap-2">
                 <span class="tm-bot-avatar tm-bot-avatar-sm"><i class="bi bi-robot"></i></span>
                 <div>
-                    <div class="text-white fw-semibold small">TechMobi AI Bot</div>
-                    <div class="text-white-50" style="font-size: 11px;">Instant product &amp; store answers</div>
+                    <div class="text-white fw-semibold small">Piku &mdash; TechMobi AI</div>
+                    <div class="text-white-50" style="font-size: 11px;">Ask me anything about TechMobi</div>
                 </div>
             </div>
             <div class="d-flex align-items-center gap-1">
@@ -185,7 +185,7 @@
         </div>
         <div id="tm-chat-messages" class="tm-chat-messages p-3">
             <div class="tm-msg tm-msg-bot">
-                <div class="tm-bubble">Hi! Ask me any product price, spec, stock, or delivery question.</div>
+                <div class="tm-bubble">Hi, I'm Piku! Ask me anything about TechMobi products, prices, specs, or delivery.</div>
             </div>
         </div>
         <div id="tm-chat-suggestions" class="tm-suggestions px-3 pb-2"></div>
@@ -197,9 +197,9 @@
             </button>
         </form>
     </div>
-    <button id="tm-chat-toggle" type="button" class="tm-chat-toggle shadow" aria-expanded="false" aria-label="Open TechMobi AI Bot">
+    <button id="tm-chat-toggle" type="button" class="tm-chat-toggle shadow" aria-expanded="false" aria-label="Chat with Piku">
         <i class="bi bi-robot fs-4"></i>
-        <span class="d-none d-sm-inline ms-1 fw-semibold">Ask AI</span>
+        <span class="d-none d-sm-inline ms-1 fw-semibold">Ask Piku</span>
     </button>
 </div>
 

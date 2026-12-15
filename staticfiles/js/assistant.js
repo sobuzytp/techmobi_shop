@@ -145,7 +145,7 @@
             clear: function () {
                 history = [];
                 messagesEl.innerHTML = '';
-                appendMessage('bot', "Hi! Ask me any product price, spec, stock, or delivery question.");
+                appendMessage('bot', "Hi, I'm Piku! Ask me anything about TechMobi products, prices, specs, or delivery.");
                 renderSuggestions(initialSuggestions);
             }
         };
