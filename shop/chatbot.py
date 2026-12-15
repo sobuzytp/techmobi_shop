@@ -238,7 +238,7 @@ def _get_llm_config():
 
     groq_key = _get('GROQ_API_KEY')
     if groq_key:
-        return ('openai_compat', groq_key, _get('GROQ_MODEL') or 'llama-3.1-8b-instant',
+        return ('openai_compat', groq_key, _get('GROQ_MODEL') or 'llama-3.3-70b-versatile',
                 'https://api.groq.com/openai/v1/chat/completions')
 
     openai_key = _get('OPENAI_API_KEY')
@@ -323,41 +323,59 @@ def _call_llm(message, history, system_prompt):
                     messages.append({'role': role, 'content': text})
             messages.append({'role': 'user', 'content': message})
 
-            body = json.dumps({
-                'model': model,
-                'messages': messages,
-                'temperature': 0.4,
-                'max_tokens': 250,
-            }).encode('utf-8')
-            req = urllib.request.Request(
-                endpoint,
-                data=body,
-                headers={
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json',
-                    'Authorization': f'Bearer {api_key}',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                },
-                method='POST',
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    data = json.loads(resp.read().decode('utf-8'))
-            except urllib.error.HTTPError as e:
-                err_body = ''
+            headers = {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'Authorization': f'Bearer {api_key}',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            }
+
+            models_to_try = [model]
+            if 'api.groq.com' in endpoint:
+                for fallback_m in ('llama-3.3-70b-versatile', 'openai/gpt-oss-20b', 'llama-3.1-8b-instant', 'gemma2-9b-it'):
+                    if fallback_m not in models_to_try:
+                        models_to_try.append(fallback_m)
+                # Also dynamically discover available models from Groq /models if needed
                 try:
-                    err_body = e.read().decode('utf-8', errors='replace')[:300]
+                    m_req = urllib.request.Request('https://api.groq.com/openai/v1/models', headers=headers, method='GET')
+                    with urllib.request.urlopen(m_req, timeout=6) as m_resp:
+                        m_data = json.loads(m_resp.read().decode('utf-8'))
+                    for m_obj in m_data.get('data') or []:
+                        mid = m_obj.get('id', '')
+                        if mid and 'whisper' not in mid and 'guard' not in mid and 'tts' not in mid and mid not in models_to_try:
+                            models_to_try.append(mid)
                 except Exception:
                     pass
-                _LAST_LLM_OK = False
-                _LAST_LLM_ERROR = f"LLM HTTP {e.code}: {err_body}"
-                print(f"[TechMobi AI] {_LAST_LLM_ERROR}", file=sys.stderr)
-                return None
-            choices = data.get('choices') or []
-            if choices:
-                _LAST_LLM_OK = True
-                _LAST_LLM_ERROR = ""
-                return choices[0].get('message', {}).get('content', '').strip()
+
+            for m_name in models_to_try[:6]:
+                body = json.dumps({
+                    'model': m_name,
+                    'messages': messages,
+                    'temperature': 0.4,
+                    'max_tokens': 250,
+                }).encode('utf-8')
+                req = urllib.request.Request(endpoint, data=body, headers=headers, method='POST')
+                try:
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        data = json.loads(resp.read().decode('utf-8'))
+                    choices = data.get('choices') or []
+                    if choices:
+                        _LAST_LLM_OK = True
+                        _LAST_LLM_ERROR = ""
+                        return choices[0].get('message', {}).get('content', '').strip()
+                except urllib.error.HTTPError as e:
+                    err_body = ''
+                    try:
+                        err_body = e.read().decode('utf-8', errors='replace')[:300]
+                    except Exception:
+                        pass
+                    _LAST_LLM_OK = False
+                    _LAST_LLM_ERROR = f"LLM HTTP {e.code} ({m_name}): {err_body}"
+                    print(f"[TechMobi AI] {_LAST_LLM_ERROR}", file=sys.stderr)
+                    if e.code == 404 or 'model_not_found' in err_body:
+                        continue
+                    return None
+            return None
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, KeyError) as e:
         _LAST_LLM_OK = False
         _LAST_LLM_ERROR = str(e)
