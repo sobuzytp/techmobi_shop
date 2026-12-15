@@ -33,6 +33,10 @@ urlpatterns = [
 
     path('pages/<slug:slug>/', views.page_detail, name='page'),
 
+    # built-in AI assistant
+    path('assistant/', views.assistant_page, name='assistant'),
+    path('assistant/ask/', views.assistant_ask, name='assistant_ask'),
+
     # staff
     path('dashboard/', views.dashboard, name='dashboard'),
     path('staff/invoice/<str:order_number>/', views.invoice, name='invoice'),

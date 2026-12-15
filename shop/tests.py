@@ -1256,3 +1256,72 @@ class ImportImagesTests(TestCase):
             self.assertContains(resp, 'was not found in the pictures ZIP')
             self.assertTrue(Product.objects.get(name='With Pic').image)
             self.assertFalse(Product.objects.get(name='No Pic').image)
+
+
+class ChatbotTests(TestCase):
+    def setUp(self):
+        self.cat = Category.objects.create(name='Smartphones')
+        self.phone = Product.objects.create(
+            name='Galaxy S24',
+            brand='Samsung',
+            category=self.cat,
+            price=Decimal('90000'),
+            discount_percent=10,
+            quantity=5,
+            ram='8GB',
+            storage='256GB',
+            battery='4000mAh',
+            camera='50MP',
+            warranty_months=12,
+        )
+        self.budget_phone = Product.objects.create(
+            name='Redmi Note 13',
+            brand='Xiaomi',
+            category=self.cat,
+            price=Decimal('22000'),
+            quantity=3,
+            battery='5000mAh',
+        )
+
+    def test_assistant_page_and_ask_endpoint(self):
+        resp = self.client.get(reverse('shop:assistant'))
+        self.assertEqual(resp.status_code, 200)
+
+        ask_url = reverse('shop:assistant_ask')
+        res = self.client.post(
+            ask_url,
+            data='{"message": "Galaxy S24 price"}',
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertIn('81,000', data['reply'])
+        self.assertEqual(data['intent'], 'product_qa')
+
+    def test_spec_stock_budget_and_context_answers(self):
+        ask_url = reverse('shop:assistant_ask')
+
+        # Battery spec with context product_id
+        res = self.client.post(
+            ask_url,
+            data=f'{{"message": "battery koto?", "product_id": {self.phone.pk}}}',
+            content_type='application/json',
+        )
+        self.assertIn('4000mAh', res.json()['reply'])
+
+        # Budget query
+        res = self.client.post(
+            ask_url,
+            data='{"message": "phones under 25000"}',
+            content_type='application/json',
+        )
+        self.assertIn('Redmi Note 13', res.json()['reply'])
+
+        # Delivery query
+        res = self.client.post(
+            ask_url,
+            data='{"message": "delivery charge?"}',
+            content_type='application/json',
+        )
+        self.assertEqual(res.json()['intent'], 'delivery')
+        self.assertIn('Dhaka', res.json()['reply'])

@@ -1,5 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+import json
 from urllib.parse import quote
 
 from django.conf import settings
@@ -12,13 +13,14 @@ from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Avg, Count, DecimalField, ExpressionWrapper, F, Q, Sum, Value
 from django.db.models.functions import TruncDate
+from django.http import JsonResponse
 from django.utils import timezone
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
-from . import ratelimit, services
+from . import chatbot, ratelimit, services
 from .forms import CheckoutForm, PhoneLoginForm, ReviewForm, SignupForm, TrackOrderForm, normalize_phone
 from .models import (
     Banner, BlockedPhone, Category, Coupon, Customer, Order, OrderItem, Page, Product, Review,
@@ -734,3 +736,34 @@ class ThrottledLoginView(LoginView):
 def page_detail(request, slug):
     page = get_object_or_404(Page, slug=slug, is_published=True)
     return render(request, 'shop/page.html', {'page': page})
+
+
+# ---------- built-in AI assistant ----------
+
+def assistant_page(request):
+    return render(request, 'shop/assistant.html')
+
+
+@require_POST
+def assistant_ask(request):
+    ip_key = ratelimit.make_key('ai-chat', ratelimit.client_ip(request))
+    if ratelimit.is_limited(ip_key, 60, 5 * 60):
+        return JsonResponse(
+            {'error': 'Too many messages. Please wait a moment and try again.'},
+            status=429,
+        )
+    ratelimit.record(ip_key, 5 * 60)
+
+    try:
+        payload = json.loads(request.body.decode('utf-8') or '{}')
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JsonResponse({'error': 'Invalid JSON payload.'}, status=400)
+
+    message = str(payload.get('message', ''))[:500]
+    raw_pid = payload.get('product_id')
+    product_id = None
+    if raw_pid is not None and str(raw_pid).isdigit():
+        product_id = int(raw_pid)
+
+    result = chatbot.answer_question(message, product_id=product_id)
+    return JsonResponse(result)
