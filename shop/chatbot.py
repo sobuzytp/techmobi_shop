@@ -282,7 +282,16 @@ def _call_llm(message, history, system_prompt):
                     url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m_name}:generateContent?key={api_key}"
                 else:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}"
-                req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'User-Agent': 'TechMobi-Piku/1.0',
+                    },
+                    method='POST',
+                )
                 try:
                     with urllib.request.urlopen(req, timeout=12) as resp:
                         data = json.loads(resp.read().decode('utf-8'))
@@ -325,12 +334,25 @@ def _call_llm(message, history, system_prompt):
                 data=body,
                 headers={
                     'Content-Type': 'application/json',
+                    'Accept': 'application/json',
                     'Authorization': f'Bearer {api_key}',
+                    'User-Agent': 'TechMobi-Piku/1.0',
                 },
                 method='POST',
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    data = json.loads(resp.read().decode('utf-8'))
+            except urllib.error.HTTPError as e:
+                err_body = ''
+                try:
+                    err_body = e.read().decode('utf-8', errors='replace')[:300]
+                except Exception:
+                    pass
+                _LAST_LLM_OK = False
+                _LAST_LLM_ERROR = f"LLM HTTP {e.code}: {err_body}"
+                print(f"[TechMobi AI] {_LAST_LLM_ERROR}", file=sys.stderr)
+                return None
             choices = data.get('choices') or []
             if choices:
                 _LAST_LLM_OK = True
@@ -527,6 +549,14 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
             'products': [],
             'suggestions': ['Delivery charge?', 'Contact support'],
             'intent': 'track_order',
+        }
+
+    if token_set & {'order', 'buy', 'purchase', 'checkout'} and token_set & {'how', 'can', 'place', 'want'}:
+        return {
+            'reply': "To order, open any product page, click 'Add to Cart', and proceed to checkout—we deliver nationwide with Cash on Delivery!",
+            'products': [],
+            'suggestions': ['Delivery charge?', 'Featured phones', 'How do I track my order?'],
+            'intent': 'how_to_order',
         }
 
     if token_set & {'address', 'location', 'contact', 'call', 'email', 'whatsapp', 'hours', 'open'} and not context_product:
