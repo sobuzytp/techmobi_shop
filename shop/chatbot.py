@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -210,7 +211,6 @@ def _call_llm(message, history, system_prompt):
     try:
         if cfg[0] == 'gemini':
             _, api_key, model = cfg
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
             contents = []
             for turn in (history or [])[-6:]:
                 role = 'user' if turn.get('role') == 'user' else 'model'
@@ -224,14 +224,31 @@ def _call_llm(message, history, system_prompt):
                 'contents': contents,
                 'generationConfig': {'temperature': 0.4, 'maxOutputTokens': 250},
             }).encode('utf-8')
-            req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-            candidates = data.get('candidates') or []
-            if candidates:
-                parts = candidates[0].get('content', {}).get('parts', [])
-                if parts:
-                    return parts[0].get('text', '').strip()
+
+            models_to_try = [model] + [m for m in ('gemini-2.5-flash', 'gemini-2.0-flash') if m != model]
+            is_vertex_key = api_key.startswith('AQ.')
+            for m_name in models_to_try:
+                if is_vertex_key:
+                    url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m_name}:generateContent?key={api_key}"
+                else:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{m_name}:generateContent?key={api_key}"
+                req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+                try:
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        data = json.loads(resp.read().decode('utf-8'))
+                    candidates = data.get('candidates') or []
+                    if candidates:
+                        parts = candidates[0].get('content', {}).get('parts', [])
+                        if parts:
+                            return parts[0].get('text', '').strip()
+                except urllib.error.HTTPError as e:
+                    err_body = ''
+                    try:
+                        err_body = e.read().decode('utf-8', errors='replace')[:300]
+                    except Exception:
+                        pass
+                    print(f"[TechMobi AI] Gemini HTTP {e.code} ({m_name}): {err_body}", file=sys.stderr)
+                    continue
 
         elif cfg[0] == 'openai_compat':
             _, api_key, model, endpoint = cfg
@@ -263,7 +280,8 @@ def _call_llm(message, history, system_prompt):
             choices = data.get('choices') or []
             if choices:
                 return choices[0].get('message', {}).get('content', '').strip()
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, KeyError):
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, KeyError) as e:
+        print(f"[TechMobi AI] LLM error: {e}", file=sys.stderr)
         return None
     return None
 
@@ -359,7 +377,7 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
     categories = list(Category.objects.values_list('name', flat=True))
     in_stock_products = [p for p in all_products if p.in_stock]
 
-    # 1. Greetings & identity
+    # 1. Greetings, acknowledgments & identity
     greetings = {'hi', 'hello', 'hey', 'hlw', 'greetings', 'good', 'morning', 'afternoon', 'evening'}
     if token_set <= greetings or (len(tokens) <= 3 and token_set & {'hi', 'hello', 'hey', 'hlw'}):
         return {
@@ -367,6 +385,23 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
             'products': [],
             'suggestions': ['How many products do you have?', 'Phones under Tk 25,000', 'Delivery charge?'],
             'intent': 'greeting',
+        }
+
+    acks = {'great', 'ok', 'okay', 'cool', 'nice', 'awesome', 'perfect', 'thanks', 'thank', 'ty', 'thx', 'alright', 'sure', 'got', 'understood', 'fine', 'wow'}
+    if token_set <= acks or (len(tokens) <= 3 and token_set & {'thanks', 'thank', 'great', 'awesome', 'okay', 'ok'}):
+        return {
+            'reply': "Glad to help! Let me know if you'd like to check any product, compare models, or ask about delivery.",
+            'products': [],
+            'suggestions': ['Featured phones', 'What brands do you sell?', 'Phones under Tk 25,000'],
+            'intent': 'acknowledgment',
+        }
+
+    if token_set & {'bye', 'goodbye', 'cya', 'later'}:
+        return {
+            'reply': "Goodbye! Feel free to come back anytime if you have more questions.",
+            'products': [],
+            'suggestions': ['Featured phones', 'Delivery charge?'],
+            'intent': 'goodbye',
         }
 
     if ('who' in token_set and 'you' in token_set) or ('what' in token_set and 'you' in token_set and 'do' in token_set):
