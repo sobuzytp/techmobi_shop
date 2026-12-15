@@ -1,90 +1,51 @@
-"""Built-in TechMobi AI / NLP Product & Store Assistant.
+"""TechMobi AI Assistant (RAG + LLM with smart local English NLP fallback).
 
-Pure Python + Django ORM (no external paid API or heavy ML dependencies required),
-so it runs reliably on shared cPanel hosting and answers product, spec, stock,
-budget, and store-policy questions in concise one-line responses.
+- Builds live store & product context from Django models (Product, Category,
+  ShopSettings, Page) so answers always reflect real prices, stock, and specs.
+- If GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY is configured in the
+  environment (or Django settings), uses that LLM via Python's built-in
+  urllib (zero extra pip packages needed on cPanel) to answer any natural
+  English question conversationally.
+- Falls back cleanly to a natural-English local NLP engine when no API key
+  is set or if the external API is unavailable.
 """
+import json
 import math
+import os
 import re
+import urllib.error
+import urllib.request
 from collections import Counter
 from difflib import SequenceMatcher
 
+from django.conf import settings
 from django.urls import reverse
 
 from .models import Category, Page, Product, ShopSettings
 
-# Stopwords ignored during product matching so common question words don't skew scores.
 STOPWORDS = {
     'a', 'an', 'the', 'is', 'are', 'was', 'were', 'am', 'be', 'been', 'being',
     'do', 'does', 'did', 'have', 'has', 'had', 'can', 'could', 'will', 'would',
-    'what', 'which', 'who', 'whom', 'whose', 'where', 'when', 'why', 'how',
-    'this', 'that', 'these', 'those', 'it', 'its', 'for', 'of', 'in', 'on',
-    'at', 'to', 'from', 'by', 'with', 'about', 'and', 'or', 'but', 'if', 'me',
-    'my', 'your', 'you', 'we', 'our', 'tell', 'give', 'show', 'need', 'want',
-    'please', 'plz', 'pls', 'bro', 'vai', 'bhai', 'er', 'ta', 'ti', 'te', 'ke',
-    'ki', 'koto', 'ache', 'ase', 'nai', 'nei', 'kemon', 'kobe', 'koi', 'kothay',
-    'moddhe', 'under', 'below', 'within', 'price', 'cost', 'dam', 'taka', 'tk',
-    'bdt', 'stock', 'available', 'availability', 'spec', 'specs', 'specification',
-    'details', 'detail', 'info', 'phone', 'mobile', 'product', 'item',
-}
-
-# Bengali & Banglish -> normalized English keywords
-SYNONYM_MAP = {
-    'দাম': 'price',
-    'কত': 'koto',
-    'টাকা': 'tk',
-    'স্টক': 'stock',
-    'আছে': 'available',
-    'নাই': 'out',
-    'ব্যাটারি': 'battery',
-    'ক্যামেরা': 'camera',
-    'র‍্যাম': 'ram',
-    'র্যাম': 'ram',
-    'স্টোরেজ': 'storage',
-    'মেমোরি': 'storage',
-    'ডিসপ্লে': 'display',
-    'স্ক্রিন': 'display',
-    'প্রসেসর': 'processor',
-    'চিপসেট': 'processor',
-    'চার্জিং': 'charging',
-    'চার্জার': 'charging',
-    'ওয়ারেন্টি': 'warranty',
-    'ওয়ারেন্টি': 'warranty',
-    'গ্যারান্টি': 'warranty',
-    'ডেলিভারি': 'delivery',
-    'চার্জ': 'charge',
-    'ঠিকানা': 'address',
-    'লোকেশন': 'address',
-    'কোথায়': 'address',
-    'কোথায়': 'address',
-    'অর্ডার': 'order',
-    'ট্র্যাক': 'track',
-    'ডিসকাউন্ট': 'discount',
-    'অফার': 'discount',
-    'ছাড়': 'discount',
-    'ছাড়': 'discount',
-    'সস্তা': 'cheapest',
-    'বাজেট': 'budget',
-    'ফোন': 'phone',
-    'মোবাইল': 'phone',
-    'কালার': 'color',
-    'রং': 'color',
-    'সিম': 'sim',
-    'নেটওয়ার্ক': 'network',
-    'নেটওয়ার্ক': 'network',
-    'বক্স': 'box',
+    'should', 'may', 'might', 'must', 'what', 'which', 'who', 'whom', 'whose',
+    'where', 'when', 'why', 'how', 'this', 'that', 'these', 'those', 'it', 'its',
+    'for', 'of', 'in', 'on', 'at', 'to', 'from', 'by', 'with', 'about', 'and',
+    'or', 'but', 'if', 'me', 'my', 'your', 'you', 'we', 'our', 'they', 'their',
+    'tell', 'give', 'show', 'need', 'want', 'please', 'plz', 'pls', 'any', 'some',
+    'many', 'much', 'phone', 'phones', 'mobile', 'mobiles', 'product', 'products',
+    'item', 'items', 'price', 'cost', 'tk', 'bdt', 'stock', 'available',
+    'availability', 'spec', 'specs', 'specification', 'details', 'detail', 'info',
 }
 
 SPEC_KEYWORDS = {
-    'price': {'price', 'cost', 'dam', 'koto', 'rate', 'tk', 'taka', 'bdt', 'discount', 'offer'},
-    'stock': {'stock', 'available', 'availability', 'ache', 'ase', 'nai', 'nei', 'qty', 'quantity', 'left'},
+    'price': {'price', 'cost', 'rate', 'tk', 'bdt', 'discount', 'offer', 'expensive', 'cheap'},
+    'stock': {'stock', 'available', 'availability', 'qty', 'quantity', 'left', 'buy'},
     'ram': {'ram', 'memory'},
     'storage': {'storage', 'rom', 'gb', 'tb', 'capacity'},
     'battery': {'battery', 'mah', 'backup'},
     'charging': {'charging', 'charger', 'watt', 'fast'},
     'camera': {'camera', 'mp', 'megapixel', 'selfie', 'photo', 'video'},
     'display': {'display', 'screen', 'amoled', 'oled', 'lcd', 'hz', 'refresh', 'inch'},
-    'processor': {'processor', 'chipset', 'cpu', 'snapdragon', 'dimensity', 'exynos', 'bionic', 'helio', 'tensor'},
+    'processor': {'processor', 'chipset', 'cpu', 'snapdragon', 'dimensity', 'exynos', 'bionic', 'helio', 'tensor', 'gaming'},
     'os': {'os', 'android', 'ios', 'version', 'operating', 'system'},
     'network': {'network', '5g', '4g', 'lte', 'wifi', 'bluetooth', 'nfc'},
     'sim': {'sim', 'esim', 'dual'},
@@ -97,18 +58,14 @@ SPEC_KEYWORDS = {
 
 
 def _format_tk(amount):
-    """Format Decimal/number like 24990.00 -> '24,990'."""
     val = float(amount)
     if val.is_integer():
         return f"{int(val):,}"
     return f"{val:,.2f}"
 
 
-def _normalize(text):
-    text = (text or '').strip().lower()
-    for src, dst in SYNONYM_MAP.items():
-        text = text.replace(src, f' {dst} ')
-    tokens = re.findall(r'[a-z0-9]+', text)
+def _tokenize(text):
+    tokens = re.findall(r'[a-z0-9]+', (text or '').lower())
     return ' '.join(tokens), tokens
 
 
@@ -130,28 +87,7 @@ def _product_card(product):
     }
 
 
-def _extract_budget(norm_text):
-    """Extract numeric budget like 'under 25000', '20k', '30,000 tk'."""
-    m = re.search(r'(\d+(?:[.,]\d+)?)\s*k\b', norm_text)
-    if m:
-        return int(float(m.group(1).replace(',', '')) * 1000)
-    matches = re.findall(r'\b(\d{4,7})\b', norm_text)
-    if matches:
-        return int(matches[0])
-    return None
-
-
-def _detect_spec_intents(tokens):
-    token_set = set(tokens)
-    matched = []
-    for key, kws in SPEC_KEYWORDS.items():
-        if token_set & kws:
-            matched.append(key)
-    return matched
-
-
 def _score_products(query_norm, query_tokens, products):
-    """Score products using exact name match + fuzzy similarity + TF-IDF overlap."""
     q_content = _content_tokens(query_tokens)
     if not q_content:
         return []
@@ -165,7 +101,7 @@ def _score_products(query_norm, query_tokens, products):
             p.highlights, p.processor, p.ram, p.storage, p.display,
             p.battery, p.camera, p.os, p.network, p.color, p.ai_notes, p.faq,
         ]))
-        _, p_tokens = _normalize(blob)
+        _, p_tokens = _tokenize(blob)
         tf = Counter(p_tokens)
         docs.append((p, tf, len(p_tokens) or 1))
         for term in tf:
@@ -174,31 +110,26 @@ def _score_products(query_norm, query_tokens, products):
     n_docs = len(docs) or 1
     scored = []
     for p, tf, doc_len in docs:
-        name_norm, name_tokens = _normalize(f"{p.name} {p.brand}")
+        name_norm, name_tokens = _tokenize(f"{p.name} {p.brand}")
         score = 0.0
 
-        # 1. Exact/substring name match
         if name_norm and name_norm in query_norm:
             score += 12.0
         elif query_norm in name_norm and len(query_norm) >= 4:
             score += 8.0
 
-        # 2. SKU match
         if p.sku and p.sku.lower() in query_tokens:
             score += 10.0
 
-        # 3. Direct token overlap on product name + brand
         name_set = set(name_tokens)
         overlap = sum(1 for t in q_content if t in name_set)
         score += overlap * 3.5
 
-        # 4. Fuzzy match for typos against product name tokens
         for qt in q_content:
             best_fuzzy = max((SequenceMatcher(None, qt, nt).ratio() for nt in name_set), default=0.0)
             if best_fuzzy >= 0.82:
                 score += best_fuzzy * 2.5
 
-        # 5. TF-IDF weighted match across all product text
         tfidf_score = 0.0
         for qt in q_content:
             if qt in tf:
@@ -206,18 +137,155 @@ def _score_products(query_norm, query_tokens, products):
                 tfidf_score += (tf[qt] / doc_len) * idf * 10.0
         score += tfidf_score
 
-        if score > 0.5:
+        if score > 0.4:
             scored.append((score, p))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     return scored
 
 
+def _build_rag_context(all_products, settings_obj, context_product=None):
+    """Build a concise, complete knowledge base of the store for the LLM."""
+    categories = list(Category.objects.values_list('name', flat=True))
+    brands = sorted({p.brand for p in all_products if p.brand})
+    in_stock_count = sum(1 for p in all_products if p.in_stock)
+
+    lines = [
+        f"Store: TechMobi ({settings_obj.shop_address})",
+        f"Phone: {settings_obj.shop_phone} | Email: {settings_obj.shop_email} | Hours: {settings_obj.opening_hours or 'Daily'}",
+        f"Payment: Cash on Delivery (COD) across Bangladesh.",
+        f"Delivery: Tk {_format_tk(settings_obj.delivery_charge_inside)} inside Dhaka, Tk {_format_tk(settings_obj.delivery_charge_outside)} outside Dhaka."
+        + (f" Free delivery over Tk {_format_tk(settings_obj.free_delivery_threshold)}." if settings_obj.free_delivery_threshold else ""),
+        f"Catalog Summary: {len(all_products)} total products ({in_stock_count} in stock). Categories: {', '.join(categories) or 'None'}. Brands: {', '.join(brands) or 'None'}.",
+    ]
+    if context_product:
+        lines.append(f"User is currently viewing: {context_product.name} (ID {context_product.pk}).")
+
+    lines.append("\nProducts:")
+    for p in all_products[:60]:
+        specs = ', '.join(f"{k}: {v}" for k, v in p.specs[:8])
+        stock_str = f"In stock ({p.quantity})" if p.in_stock else "Out of stock"
+        disc_str = f" ({p.discount_percent}% off, orig Tk {_format_tk(p.price)})" if p.discount_percent else ""
+        notes = f" | Notes: {p.ai_notes.strip()[:160]}" if p.ai_notes.strip() else ""
+        lines.append(
+            f"- {p.name} | Brand: {p.brand or '-'} | Cat: {p.category.name if p.category else '-'} | "
+            f"Price: Tk {_format_tk(p.discounted_price)}{disc_str} | {stock_str} | {specs}{notes}"
+        )
+
+    pages = Page.objects.filter(is_published=True)
+    if pages:
+        lines.append("\nStore Pages:")
+        for pg in pages[:8]:
+            snippet = ' '.join((pg.content or '').split())[:180]
+            lines.append(f"- {pg.title}: {snippet}")
+
+    return "\n".join(lines)
+
+
+def _get_llm_config():
+    """Return (provider, api_key, model) from env or Django settings, or None."""
+    gemini_key = os.environ.get('GEMINI_API_KEY') or getattr(settings, 'GEMINI_API_KEY', '')
+    if gemini_key:
+        return ('gemini', gemini_key, os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash'))
+
+    groq_key = os.environ.get('GROQ_API_KEY') or getattr(settings, 'GROQ_API_KEY', '')
+    if groq_key:
+        return ('openai_compat', groq_key, os.environ.get('GROQ_MODEL', 'llama-3.1-8b-instant'),
+                'https://api.groq.com/openai/v1/chat/completions')
+
+    openai_key = os.environ.get('OPENAI_API_KEY') or getattr(settings, 'OPENAI_API_KEY', '')
+    if openai_key:
+        return ('openai_compat', openai_key, os.environ.get('OPENAI_MODEL', 'gpt-4o-mini'),
+                'https://api.openai.com/v1/chat/completions')
+
+    return None
+
+
+def _call_llm(message, history, system_prompt):
+    """Call configured LLM using stdlib urllib. Returns reply string or None on failure."""
+    cfg = _get_llm_config()
+    if not cfg:
+        return None
+
+    try:
+        if cfg[0] == 'gemini':
+            _, api_key, model = cfg
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            contents = []
+            for turn in (history or [])[-6:]:
+                role = 'user' if turn.get('role') == 'user' else 'model'
+                text = str(turn.get('text', '')).strip()
+                if text:
+                    contents.append({'role': role, 'parts': [{'text': text}]})
+            contents.append({'role': 'user', 'parts': [{'text': message}]})
+
+            body = json.dumps({
+                'system_instruction': {'parts': [{'text': system_prompt}]},
+                'contents': contents,
+                'generationConfig': {'temperature': 0.4, 'maxOutputTokens': 250},
+            }).encode('utf-8')
+            req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            candidates = data.get('candidates') or []
+            if candidates:
+                parts = candidates[0].get('content', {}).get('parts', [])
+                if parts:
+                    return parts[0].get('text', '').strip()
+
+        elif cfg[0] == 'openai_compat':
+            _, api_key, model, endpoint = cfg
+            messages = [{'role': 'system', 'content': system_prompt}]
+            for turn in (history or [])[-6:]:
+                role = 'user' if turn.get('role') == 'user' else 'assistant'
+                text = str(turn.get('text', '')).strip()
+                if text:
+                    messages.append({'role': role, 'content': text})
+            messages.append({'role': 'user', 'content': message})
+
+            body = json.dumps({
+                'model': model,
+                'messages': messages,
+                'temperature': 0.4,
+                'max_tokens': 250,
+            }).encode('utf-8')
+            req = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={
+                    'Content-Type': 'application/json',
+                    'Authorization': f'Bearer {api_key}',
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            choices = data.get('choices') or []
+            if choices:
+                return choices[0].get('message', {}).get('content', '').strip()
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, KeyError):
+        return None
+    return None
+
+
+def _extract_budget(norm_text):
+    m = re.search(r'(\d+(?:[.,]\d+)?)\s*k\b', norm_text)
+    if m:
+        return int(float(m.group(1).replace(',', '')) * 1000)
+    matches = re.findall(r'\b(\d{4,7})\b', norm_text)
+    if matches:
+        return int(matches[0])
+    return None
+
+
+def _detect_spec_intents(tokens):
+    token_set = set(tokens)
+    return [key for key, kws in SPEC_KEYWORDS.items() if token_set & kws]
+
+
 def _answer_product_spec(product, spec_intents, query_norm):
-    """Return a concise one-line answer for the matched product and requested spec."""
-    # Check product-specific FAQ first if question resembles one
     for q, a in product.faq_pairs:
-        q_norm, q_toks = _normalize(q)
+        _, q_toks = _tokenize(q)
         q_content = set(_content_tokens(q_toks))
         user_content = set(_content_tokens(query_norm.split()))
         if q_content and len(q_content & user_content) >= max(2, len(q_content) // 2):
@@ -228,27 +296,27 @@ def _answer_product_spec(product, spec_intents, query_norm):
         if intent == 'price':
             if product.discount_percent:
                 parts.append(
-                    f"{product.name} costs Tk {_format_tk(product.discounted_price)} "
+                    f"{product.name} is priced at Tk {_format_tk(product.discounted_price)} "
                     f"({product.discount_percent}% off from Tk {_format_tk(product.price)})."
                 )
             else:
-                parts.append(f"{product.name} costs Tk {_format_tk(product.price)}.")
+                parts.append(f"{product.name} is priced at Tk {_format_tk(product.price)}.")
         elif intent == 'stock':
             if product.in_stock:
-                parts.append(f"Yes, {product.name} is in stock ({product.quantity} available).")
+                parts.append(f"Yes, {product.name} is currently in stock ({product.quantity} units available).")
             else:
                 parts.append(f"Sorry, {product.name} is currently out of stock.")
         elif intent == 'ram' and product.ram:
-            parts.append(f"{product.name} has {product.ram} RAM.")
+            parts.append(f"{product.name} comes with {product.ram} of RAM.")
         elif intent == 'storage' and product.storage:
-            parts.append(f"{product.name} has {product.storage} storage.")
+            parts.append(f"{product.name} has {product.storage} of internal storage.")
         elif intent == 'battery' and product.battery:
             extra = f" with {product.charging}" if product.charging else ""
-            parts.append(f"{product.name} has a {product.battery} battery{extra}.")
+            parts.append(f"{product.name} packs a {product.battery} battery{extra}.")
         elif intent == 'charging' and product.charging:
             parts.append(f"{product.name} supports {product.charging}.")
         elif intent == 'camera' and product.camera:
-            parts.append(f"{product.name} features a {product.camera} camera.")
+            parts.append(f"{product.name} features a {product.camera} camera setup.")
         elif intent == 'display' and product.display:
             parts.append(f"{product.name} has a {product.display} display.")
         elif intent == 'processor' and product.processor:
@@ -262,73 +330,91 @@ def _answer_product_spec(product, spec_intents, query_norm):
         elif intent == 'color' and product.color:
             parts.append(f"{product.name} is available in {product.color}.")
         elif intent == 'condition':
-            parts.append(f"{product.name} is {product.get_condition_display()}.")
+            parts.append(f"{product.name} is in {product.get_condition_display()} condition.")
         elif intent == 'warranty':
-            w = product.warranty_label or "No warranty"
-            parts.append(f"{product.name} comes with {w} warranty." if product.warranty_months else f"{product.name} has no warranty.")
+            w = product.warranty_label or "no warranty"
+            parts.append(f"{product.name} includes a {w} warranty." if product.warranty_months else f"{product.name} does not include a warranty.")
         elif intent == 'in_the_box' and product.box_list:
-            parts.append(f"In the box for {product.name}: {', '.join(product.box_list)}.")
+            parts.append(f"Inside the {product.name} box, you get: {', '.join(product.box_list)}.")
         elif intent == 'sku' and product.sku:
-            parts.append(f"SKU for {product.name} is {product.sku}.")
+            parts.append(f"The model/SKU code for {product.name} is {product.sku}.")
 
     if parts:
-        # Deduplicate while preserving order, keep it concise
         seen = []
         for p in parts:
             if p not in seen:
                 seen.append(p)
         return ' '.join(seen[:2])
 
-    # General one-line summary of the product
-    stock_txt = "In stock" if product.in_stock else "Out of stock"
+    stock_txt = "in stock" if product.in_stock else "currently out of stock"
     key_specs = [v for v in [product.ram, product.storage, product.camera, product.battery] if v]
-    spec_str = f" ({', '.join(key_specs[:3])})" if key_specs else ""
-    return f"{product.name} is Tk {_format_tk(product.discounted_price)} — {stock_txt}{spec_str}."
+    spec_str = f" with {', '.join(key_specs[:3])}" if key_specs else ""
+    return f"{product.name} is Tk {_format_tk(product.discounted_price)} ({stock_txt}){spec_str}."
 
 
-def answer_question(message, product_id=None):
-    """Process a user question and return a structured one-line response dict."""
-    raw = (message or '').strip()
-    if not raw:
-        return {
-            'reply': "Ask me anything about our products, prices, specs, stock, or delivery!",
-            'products': [],
-            'suggestions': ['In-stock phones', 'Phones under Tk 25,000', 'Delivery charge?'],
-            'intent': 'empty',
-        }
-
-    norm_text, tokens = _normalize(raw)
+def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, context_product):
+    """Natural-English local NLP fallback when no external LLM key is configured."""
     token_set = set(tokens)
-    settings_obj = ShopSettings.load()
+    brands = sorted({p.brand for p in all_products if p.brand})
+    categories = list(Category.objects.values_list('name', flat=True))
+    in_stock_products = [p for p in all_products if p.in_stock]
 
-    # 1. Greetings
-    greetings = {'hi', 'hello', 'hey', 'hlw', 'salam', 'assalamu', 'alaikum', 'good', 'morning', 'evening'}
-    if token_set <= greetings or (len(tokens) <= 3 and token_set & {'hi', 'hello', 'hey', 'hlw', 'salam'}):
+    # 1. Greetings & identity
+    greetings = {'hi', 'hello', 'hey', 'hlw', 'greetings', 'good', 'morning', 'afternoon', 'evening'}
+    if token_set <= greetings or (len(tokens) <= 3 and token_set & {'hi', 'hello', 'hey', 'hlw'}):
         return {
-            'reply': "Hello! I'm TechMobi AI — ask me any product price, spec, stock, or delivery question.",
+            'reply': "Hi there! I'm the TechMobi AI Assistant. Ask me anything about our phones, specs, prices, or store policies.",
             'products': [],
-            'suggestions': ['Featured phones', 'Phones under Tk 30,000', 'Delivery charge?'],
+            'suggestions': ['How many products do you have?', 'Phones under Tk 25,000', 'Delivery charge?'],
             'intent': 'greeting',
         }
 
-    # 2. Store / Policy Intents (check before product matching if no product is named)
+    if ('who' in token_set and 'you' in token_set) or ('what' in token_set and 'you' in token_set and 'do' in token_set):
+        return {
+            'reply': "I'm TechMobi's AI shopping assistant—I can help you find products, check prices and specs, compare models, and answer delivery or warranty questions.",
+            'products': [],
+            'suggestions': ['How many products do you have?', 'Featured phones', 'What brands do you sell?'],
+            'intent': 'identity',
+        }
+
+    # 2. Catalog count / inventory overview ("how many products do you have?", "what do you sell?")
+    if (('how' in token_set and 'many' in token_set) or 'total' in token_set or 'count' in token_set) and (
+        token_set & {'product', 'products', 'phone', 'phones', 'item', 'items', 'stock', 'have', 'sell', 'store'}
+    ):
+        cat_txt = f" across {', '.join(categories)}" if categories else ""
+        return {
+            'reply': f"We currently have {len(all_products)} products in our store ({len(in_stock_products)} in stock right now){cat_txt}.",
+            'products': [_product_card(p) for p in in_stock_products[:3]],
+            'suggestions': ['What brands do you sell?', 'Featured phones', 'Cheapest phone'],
+            'intent': 'catalog_count',
+        }
+
+    if ('what' in token_set and ('sell' in token_set or 'have' in token_set or 'offer' in token_set)) and not _content_tokens(tokens):
+        return {
+            'reply': f"We carry {len(all_products)} products across {', '.join(categories) or 'multiple categories'}, featuring brands like {', '.join(brands[:5]) or 'top mobile brands'}.",
+            'products': [_product_card(p) for p in in_stock_products[:3]],
+            'suggestions': ['Featured phones', 'Phones under Tk 30,000', 'Delivery charge?'],
+            'intent': 'catalog_overview',
+        }
+
+    # 3. Store & policy questions
     if token_set & {'delivery', 'shipping', 'courier', 'dhaka'}:
         inside = _format_tk(settings_obj.delivery_charge_inside)
         outside = _format_tk(settings_obj.delivery_charge_outside)
         free_over = settings_obj.free_delivery_threshold
-        free_txt = f" Free delivery on orders over Tk {_format_tk(free_over)}." if free_over else ""
+        free_txt = f" Orders over Tk {_format_tk(free_over)} qualify for free delivery." if free_over else ""
         return {
             'reply': f"Delivery is Tk {inside} inside Dhaka and Tk {outside} outside Dhaka.{free_txt}",
             'products': [],
-            'suggestions': ['Payment method?', 'Track my order', 'Show featured phones'],
+            'suggestions': ['How can I pay?', 'How do I track my order?', 'Featured phones'],
             'intent': 'delivery',
         }
 
     if token_set & {'payment', 'pay', 'cod', 'bkash', 'nagad', 'card', 'cash'}:
         return {
-            'reply': "We accept Cash on Delivery (COD) nationwide across Bangladesh — pay when you receive your order.",
+            'reply': "We support Cash on Delivery (COD) nationwide across Bangladesh, so you pay when your order arrives.",
             'products': [],
-            'suggestions': ['Delivery charge?', 'Warranty policy', 'In-stock phones'],
+            'suggestions': ['Delivery charge?', 'How do I track my order?'],
             'intent': 'payment',
         }
 
@@ -340,153 +426,136 @@ def answer_question(message, product_id=None):
             'intent': 'track_order',
         }
 
-    if token_set & {'address', 'location', 'contact', 'phone', 'number', 'email', 'whatsapp', 'hours', 'open'} and not product_id:
-        # Only trigger if user isn't asking about a specific phone model's specs
-        products_all = list(Product.objects.select_related('category').all())
-        if not any(_normalize(p.name)[0] in norm_text for p in products_all):
+    if token_set & {'address', 'location', 'contact', 'call', 'email', 'whatsapp', 'hours', 'open'} and not context_product:
+        if not any(_tokenize(p.name)[0] in norm_text for p in all_products):
             hours = f" ({settings_obj.opening_hours})" if settings_obj.opening_hours else ""
             return {
-                'reply': f"TechMobi is at {settings_obj.shop_address}. Call {settings_obj.shop_phone} or email {settings_obj.shop_email}{hours}.",
+                'reply': f"TechMobi is located at {settings_obj.shop_address}. You can reach us at {settings_obj.shop_phone} or {settings_obj.shop_email}{hours}.",
                 'products': [],
                 'suggestions': ['Delivery charge?', 'Payment method?'],
                 'intent': 'contact',
             }
 
-    # 3. Budget / Price-range / Ranking queries
+    # 4. Budget / rankings / categories / brands
     budget = _extract_budget(norm_text)
-    if budget and (token_set & {'under', 'below', 'within', 'budget', 'max', 'less', 'cheaper', 'tk', 'taka', 'phone', 'mobile'}):
-        matches = list(
-            Product.objects.filter(quantity__gt=0, price__lte=budget)
-            .select_related('category')
-            .order_by('-is_featured', '-price')[:4]
-        )
+    if budget and (token_set & {'under', 'below', 'within', 'budget', 'max', 'less', 'cheaper', 'tk', 'phone', 'phones', 'mobile'}):
+        matches = [p for p in in_stock_products if p.discounted_price <= budget]
+        matches.sort(key=lambda x: (not x.is_featured, -float(x.discounted_price)))
         if matches:
             names = ', '.join(f"{p.name} (Tk {_format_tk(p.discounted_price)})" for p in matches[:3])
             return {
-                'reply': f"In-stock options under Tk {_format_tk(budget)}: {names}.",
-                'products': [_product_card(p) for p in matches],
-                'suggestions': ['Cheapest phone', 'Delivery charge?'],
+                'reply': f"Here are our top in-stock options under Tk {_format_tk(budget)}: {names}.",
+                'products': [_product_card(p) for p in matches[:4]],
+                'suggestions': ['Cheapest phone', 'Featured phones'],
                 'intent': 'budget_filter',
             }
         return {
-            'reply': f"No in-stock products found under Tk {_format_tk(budget)} right now.",
+            'reply': f"We don't have any in-stock products under Tk {_format_tk(budget)} right now, though our most affordable item starts at Tk {_format_tk(min((p.discounted_price for p in in_stock_products), default=0))}.",
             'products': [],
-            'suggestions': ['Cheapest phone', 'Show all categories'],
+            'suggestions': ['Cheapest phone', 'What brands do you sell?'],
             'intent': 'budget_filter',
         }
 
-    if token_set & {'cheapest', 'cheap', 'lowest', 'budget'} and not budget:
-        cheapest = Product.objects.filter(quantity__gt=0).order_by('price').first()
-        if cheapest:
+    if token_set & {'cheapest', 'cheap', 'lowest', 'affordable'}:
+        if in_stock_products:
+            cheapest = min(in_stock_products, key=lambda p: p.discounted_price)
             return {
-                'reply': f"Our most affordable in-stock item is {cheapest.name} at Tk {_format_tk(cheapest.discounted_price)}.",
+                'reply': f"Our most affordable in-stock product is {cheapest.name} at Tk {_format_tk(cheapest.discounted_price)}.",
                 'products': [_product_card(cheapest)],
-                'suggestions': [f"{cheapest.name} specs?", 'Featured phones'],
+                'suggestions': [f"Tell me about {cheapest.name}", 'Featured phones'],
                 'intent': 'cheapest',
             }
 
     if token_set & {'expensive', 'costliest', 'highest', 'flagship', 'premium'}:
-        top = Product.objects.filter(quantity__gt=0).order_by('-price').first()
-        if top:
+        if in_stock_products:
+            top = max(in_stock_products, key=lambda p: p.discounted_price)
             return {
                 'reply': f"Our top flagship in stock is {top.name} at Tk {_format_tk(top.discounted_price)}.",
                 'products': [_product_card(top)],
-                'suggestions': [f"{top.name} specs?", 'Cheapest phone'],
+                'suggestions': [f"Tell me about {top.name}", 'Cheapest phone'],
                 'intent': 'expensive',
             }
 
-    if token_set & {'discount', 'offer', 'sale', 'deals'} and not product_id:
-        discounted = list(Product.objects.filter(quantity__gt=0, discount_percent__gt=0).order_by('-discount_percent')[:4])
+    if token_set & {'discount', 'offer', 'sale', 'deals'} and not context_product:
+        discounted = sorted([p for p in in_stock_products if p.discount_percent > 0], key=lambda p: -p.discount_percent)
         if discounted:
             summary = ', '.join(f"{p.name} ({p.discount_percent}% off)" for p in discounted[:3])
             return {
-                'reply': f"Current offers: {summary}.",
-                'products': [_product_card(p) for p in discounted],
+                'reply': f"We currently have discounts on: {summary}.",
+                'products': [_product_card(p) for p in discounted[:4]],
                 'suggestions': ['Featured phones', 'Delivery charge?'],
                 'intent': 'discount_list',
             }
 
     if token_set & {'category', 'categories'}:
-        cats = list(Category.objects.values_list('name', flat=True))
-        if cats:
-            return {
-                'reply': f"We have {len(cats)} categories: {', '.join(cats)}.",
-                'products': [],
-                'suggestions': ['Featured phones', 'In-stock phones'],
-                'intent': 'categories',
-            }
+        return {
+            'reply': f"We have {len(categories)} categories: {', '.join(categories)}." if categories else "We carry smartphones and tech accessories.",
+            'products': [],
+            'suggestions': ['What brands do you sell?', 'Featured phones'],
+            'intent': 'categories',
+        }
 
     if token_set & {'brand', 'brands'}:
-        brands = sorted({b for b in Product.objects.values_list('brand', flat=True) if b})
-        if brands:
-            return {
-                'reply': f"Available brands at TechMobi: {', '.join(brands)}.",
-                'products': [],
-                'suggestions': ['Featured phones', 'Cheapest phone'],
-                'intent': 'brands',
-            }
+        return {
+            'reply': f"We currently carry products from {', '.join(brands)}." if brands else "We carry multiple popular smartphone brands.",
+            'products': [],
+            'suggestions': ['Featured phones', 'How many products do you have?'],
+            'intent': 'brands',
+        }
 
     if token_set & {'featured', 'recommend', 'best', 'popular'} and len(_content_tokens(tokens)) <= 2:
-        featured = list(Product.objects.filter(quantity__gt=0, is_featured=True)[:4])
-        if not featured:
-            featured = list(Product.objects.filter(quantity__gt=0)[:4])
+        featured = [p for p in in_stock_products if p.is_featured][:4] or in_stock_products[:4]
         if featured:
             names = ', '.join(f"{p.name} (Tk {_format_tk(p.discounted_price)})" for p in featured[:3])
             return {
-                'reply': f"Top picks in stock: {names}.",
+                'reply': f"Our top recommended picks in stock are {names}.",
                 'products': [_product_card(p) for p in featured],
                 'suggestions': ['Phones under Tk 30,000', 'Delivery charge?'],
                 'intent': 'featured',
             }
 
-    # 4. Product Search & Spec-level Q&A
-    all_products = list(Product.objects.select_related('category').all())
+    # 5. Product search & spec Q&A
     scored = _score_products(norm_text, tokens, all_products)
     spec_intents = _detect_spec_intents(tokens)
 
-    # Check if user is viewing a specific product and didn't name another product strongly
-    context_product = None
-    if product_id:
-        context_product = next((p for p in all_products if p.pk == int(product_id)), None)
-
-    best_product = None
-    extra_products = []
-    if scored and scored[0][0] >= 2.5:
+    if scored and scored[0][0] >= 1.8:
         best_product = scored[0][1]
-        # If query is broad (e.g. a brand name like "Samsung"), return up to 3 matching items
-        if len(_content_tokens(tokens)) <= 2 and not spec_intents and len(scored) > 1 and scored[1][0] >= scored[0][0] * 0.75:
+        if len(_content_tokens(tokens)) <= 2 and not spec_intents and len(scored) > 1 and scored[1][0] >= scored[0][0] * 0.7:
             top_group = [p for s, p in scored[:4] if s >= scored[0][0] * 0.65]
             summary = ', '.join(f"{p.name} (Tk {_format_tk(p.discounted_price)})" for p in top_group[:3])
             return {
-                'reply': f"Matching products: {summary}.",
+                'reply': f"Here's what we have matching that: {summary}.",
                 'products': [_product_card(p) for p in top_group],
-                'suggestions': [f"{top_group[0].name} specs?", f"{top_group[0].name} stock?"],
+                'suggestions': [f"What are {top_group[0].name} specs?", f"Is {top_group[0].name} in stock?"],
                 'intent': 'product_list',
             }
-        extra_products = [_product_card(best_product)]
-    elif context_product is not None:
-        best_product = context_product
-        extra_products = [_product_card(best_product)]
-
-    if best_product is not None:
-        reply = _answer_product_spec(best_product, spec_intents, norm_text)
         return {
-            'reply': reply,
-            'products': extra_products,
+            'reply': _answer_product_spec(best_product, spec_intents, norm_text),
+            'products': [_product_card(best_product)],
             'suggestions': [
-                f"{best_product.name} price?",
-                f"{best_product.name} camera & battery?",
-                f"{best_product.name} warranty?",
+                f"What is {best_product.name}'s price?",
+                f"Does {best_product.name} have a warranty?",
             ],
             'intent': 'product_qa',
         }
 
-    # 5. CMS Pages fallback (Return Policy, About Us, etc.)
+    if context_product is not None and spec_intents:
+        return {
+            'reply': _answer_product_spec(context_product, spec_intents, norm_text),
+            'products': [_product_card(context_product)],
+            'suggestions': [
+                f"What is {context_product.name}'s price?",
+                f"Is {context_product.name} in stock?",
+            ],
+            'intent': 'product_qa',
+        }
+
+    # 6. CMS pages
     for page in Page.objects.filter(is_published=True):
-        p_norm, p_toks = _normalize(f"{page.title} {page.slug}")
+        _, p_toks = _tokenize(f"{page.title} {page.slug}")
         if set(_content_tokens(p_toks)) & set(_content_tokens(tokens)):
-            snippet = ' '.join((page.content or '').split())[:140]
-            if len(page.content or '') > 140:
+            snippet = ' '.join((page.content or '').split())[:150]
+            if len(page.content or '') > 150:
                 snippet = snippet.rstrip() + '...'
             return {
                 'reply': f"{page.title}: {snippet}",
@@ -495,10 +564,68 @@ def answer_question(message, product_id=None):
                 'intent': 'page',
             }
 
-    # 6. Polite fallback
+    # 7. Natural unavailable-brand / general fallback
+    content = _content_tokens(tokens)
+    if content and len(content) <= 2:
+        term = content[0].title()
+        brand_list = ', '.join(brands[:5]) if brands else 'our listed brands'
+        return {
+            'reply': f"We don't currently have any {term} items in our catalog. Right now we carry {brand_list}—would you like to see our featured products?",
+            'products': [_product_card(p) for p in in_stock_products[:2]],
+            'suggestions': ['What brands do you sell?', 'Featured phones', 'How many products do you have?'],
+            'intent': 'not_available',
+        }
+
     return {
-        'reply': "I couldn't find an exact match. Try asking a product name (e.g. 'Samsung Galaxy S24 price'), a budget ('under 25000'), or 'delivery charge'.",
+        'reply': "I'm here to help with anything at TechMobi! You can ask me how many products we have, which brands we carry, specific phone specs or prices, or delivery details.",
         'products': [],
-        'suggestions': ['Featured phones', 'Phones under Tk 25,000', 'Delivery charge?'],
+        'suggestions': ['How many products do you have?', 'What brands do you sell?', 'Delivery charge?'],
         'intent': 'fallback',
     }
+
+
+def answer_question(message, product_id=None, history=None):
+    """Answer any natural English question about TechMobi products and store."""
+    raw = (message or '').strip()
+    if not raw:
+        return {
+            'reply': "Ask me anything in English about our products, prices, specs, stock, or delivery!",
+            'products': [],
+            'suggestions': ['How many products do you have?', 'Phones under Tk 25,000', 'Delivery charge?'],
+            'intent': 'empty',
+        }
+
+    norm_text, tokens = _tokenize(raw)
+    all_products = list(Product.objects.select_related('category').all())
+    settings_obj = ShopSettings.load()
+    context_product = None
+    if product_id:
+        context_product = next((p for p in all_products if p.pk == int(product_id)), None)
+
+    # Try real LLM (RAG) first if API key is configured
+    rag_context = _build_rag_context(all_products, settings_obj, context_product)
+    system_prompt = (
+        "You are TechMobi's friendly, intelligent AI shopping assistant. "
+        "Always reply in natural, clear, concise English (1 to 3 sentences). "
+        "Answer any question the user asks—whether about product counts, brands, comparisons, recommendations, "
+        "specific specs, prices, stock, or store policies—using ONLY the live store data below. "
+        "If a requested brand or product is not in the store data, say so politely and mention what IS available.\n\n"
+        + rag_context
+    )
+    llm_reply = _call_llm(raw, history, system_prompt)
+    if llm_reply:
+        scored = _score_products(norm_text, tokens, all_products)
+        matched_cards = [_product_card(p) for s, p in scored[:3] if s >= 2.2]
+        if not matched_cards:
+            # Also check if the LLM mentioned specific products by name in its reply
+            reply_low = llm_reply.lower()
+            matched_cards = [_product_card(p) for p in all_products if p.name.lower() in reply_low][:3]
+        return {
+            'reply': llm_reply,
+            'products': matched_cards,
+            'suggestions': ['Compare top phones', 'Phones under Tk 30,000', 'Delivery charge?'],
+            'intent': 'llm_rag',
+        }
+
+    # Otherwise use natural-English local NLP engine
+    return _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, context_product)

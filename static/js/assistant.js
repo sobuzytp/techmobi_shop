@@ -20,6 +20,7 @@
         var askUrl = opts.askUrl;
         var csrfToken = opts.csrfToken;
         var productId = getProductIdFromUrl();
+        var history = [];
         var isSending = false;
 
         function scrollBottom() {
@@ -103,7 +104,8 @@
                 },
                 body: JSON.stringify({
                     message: q,
-                    product_id: productId
+                    product_id: productId,
+                    history: history.slice(-6)
                 })
             })
                 .then(function (res) { return res.json(); })
@@ -112,6 +114,8 @@
                     if (data.error) {
                         appendMessage('bot', data.error);
                     } else {
+                        history.push({ role: 'user', text: q });
+                        history.push({ role: 'bot', text: data.reply || '' });
                         appendMessage('bot', data.reply, data.products || []);
                         if (data.suggestions) renderSuggestions(data.suggestions);
                     }
@@ -139,6 +143,7 @@
         return {
             sendQuestion: sendQuestion,
             clear: function () {
+                history = [];
                 messagesEl.innerHTML = '';
                 appendMessage('bot', "Hi! Ask me any product price, spec, stock, or delivery question.");
                 renderSuggestions(initialSuggestions);

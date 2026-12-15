@@ -764,6 +764,7 @@ def assistant_ask(request):
     product_id = None
     if raw_pid is not None and str(raw_pid).isdigit():
         product_id = int(raw_pid)
+    history = payload.get('history') if isinstance(payload.get('history'), list) else []
 
-    result = chatbot.answer_question(message, product_id=product_id)
+    result = chatbot.answer_question(message, product_id=product_id, history=history)
     return JsonResponse(result)

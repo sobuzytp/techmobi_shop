@@ -1304,10 +1304,28 @@ class ChatbotTests(TestCase):
         # Battery spec with context product_id
         res = self.client.post(
             ask_url,
-            data=f'{{"message": "battery koto?", "product_id": {self.phone.pk}}}',
+            data=f'{{"message": "what is the battery?", "product_id": {self.phone.pk}}}',
             content_type='application/json',
         )
         self.assertIn('4000mAh', res.json()['reply'])
+
+        # Catalog count question
+        res = self.client.post(
+            ask_url,
+            data='{"message": "how many product do you have .?"}',
+            content_type='application/json',
+        )
+        self.assertEqual(res.json()['intent'], 'catalog_count')
+        self.assertIn('2 products', res.json()['reply'])
+
+        # Unavailable brand question
+        res = self.client.post(
+            ask_url,
+            data='{"message": "vivo"}',
+            content_type='application/json',
+        )
+        self.assertEqual(res.json()['intent'], 'not_available')
+        self.assertIn('Vivo', res.json()['reply'])
 
         # Budget query
         res = self.client.post(
