@@ -272,7 +272,7 @@ def _call_llm(message, history, system_prompt):
             body = json.dumps({
                 'system_instruction': {'parts': [{'text': system_prompt}]},
                 'contents': contents,
-                'generationConfig': {'temperature': 0.4, 'maxOutputTokens': 250},
+                'generationConfig': {'temperature': 0.4, 'maxOutputTokens': 350},
             }).encode('utf-8')
 
             models_to_try = [model] + [m for m in ('gemini-2.5-flash', 'gemini-2.0-flash') if m != model]
@@ -352,7 +352,7 @@ def _call_llm(message, history, system_prompt):
                     'model': m_name,
                     'messages': messages,
                     'temperature': 0.4,
-                    'max_tokens': 250,
+                    'max_tokens': 350,
                 }).encode('utf-8')
                 req = urllib.request.Request(endpoint, data=body, headers=headers, method='POST')
                 try:
@@ -512,12 +512,14 @@ def _local_nlp_answer(raw, norm_text, tokens, all_products, settings_obj, contex
             'intent': 'goodbye',
         }
 
-    if ('who' in token_set and 'you' in token_set) or ('what' in token_set and 'you' in token_set and 'do' in token_set):
+    if token_set & {'developer', 'creator', 'maker', 'author', 'built', 'created', 'made'} and token_set & {
+        'who', 'you', 'your', 'this', 'site', 'website', 'bot', 'ai', 'piku', 'techmobi', 'app'
+    }:
         return {
-            'reply': "I'm Piku, TechMobi's AI shopping assistant—I can help you find products, check prices and specs, compare models, and answer delivery or warranty questions.",
+            'reply': "TechMobi and I (Piku) were developed by MD Sobuj.",
             'products': [],
-            'suggestions': ['How many products do you have?', 'Featured phones', 'What brands do you sell?'],
-            'intent': 'identity',
+            'suggestions': ['How many products do you have?', 'Featured phones', 'Delivery charge?'],
+            'intent': 'developer',
         }
 
     # 2. Catalog count / inventory overview ("how many products do you have?", "what do you sell?")
@@ -746,9 +748,12 @@ def answer_question(message, product_id=None, history=None):
     rag_context = _build_rag_context(all_products, settings_obj, context_product)
     system_prompt = (
         "Your name is Piku, and you are TechMobi's friendly, intelligent AI shopping assistant. "
+        "Your developer / creator is MD Sobuj (if anyone asks who built, created, or developed you or TechMobi, answer clearly that MD Sobuj developed it). "
         "When greeting users or asked your name, introduce yourself as Piku from TechMobi. "
-        "Always reply in natural, clear, concise English (1 to 3 sentences). "
-        "You can answer any natural English question—including greetings, general tech advice, product counts, brands, "
+        "Language rule: Detect the user's language—if the user writes in Bengali or Banglish (Romanized Bengali like 'tor nam ki', 'dam koto', 'kemon acho', 'ki ki ache'), reply in natural, polite Bengali (বাংলা স্ক্রিপ্টে). "
+        "If the user writes in English, reply in natural, clear, concise English. "
+        "Keep answers concise (1 to 3 sentences). "
+        "You can answer any natural question—including greetings, general tech advice, product counts, brands, "
         "comparisons, recommendations, specific specs, prices, stock, or store policies. "
         "For TechMobi store facts, prices, and stock, rely strictly on the live store data below. "
         "If a requested brand or product is not in the store data, say so politely and mention what IS available.\n\n"
